@@ -1,8 +1,9 @@
 import json
-import boto3
-import uuid
 import os
-from datetime import datetime
+import uuid
+from datetime import datetime, timezone
+import boto3
+from boto3.dynamodb.conditions import Key
 
 # AWS clients
 s3_client = boto3.client('s3')
@@ -10,13 +11,46 @@ dynamodb = boto3.resource('dynamodb')
 bedrock_agent_runtime = boto3.client('bedrock-agent-runtime')
 bedrock_runtime = boto3.client('bedrock-runtime')
 
-# Environment variables (we'll set these after)
-BUCKET_NAME = os.environ.get('BUCKET_NAME', 'doc-pilot-ai')
-TABLE_NAME = os.environ.get('TABLE_NAME', 'doc-pilot')
-KNOWLEDGE_BASE_ID = os.environ.get('KNOWLEDGE_BASE_ID', 'EIOKJWQQFK')
-MODEL_ARN = os.environ.get('MODEL_ARN', 'arn:aws:bedrock:us-east-1::foundation-model/anthropic.claude-haiku-4-5')
+
+def get_required_env(name):
+    value = os.environ.get(name)
+    if not value:
+        raise RuntimeError(f"Missing required environment variable: {name}")
+    return value
+
+
+# Required environment variables (set in AWS Lambda Configuration -> Environment variables)
+BUCKET_NAME = get_required_env('BUCKET_NAME')
+TABLE_NAME = get_required_env('TABLE_NAME')
+KNOWLEDGE_BASE_ID = get_required_env('KNOWLEDGE_BASE_ID')
+MODEL_ID = get_required_env('MODEL_ID')
+
+# Optional environment variable (required only if calling POST /documents/complete)
+DATA_SOURCE_ID = os.environ.get('DATA_SOURCE_ID', '')
 
 table = dynamodb.Table(TABLE_NAME)
+
+
+def utc_now_iso():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def invoke_claude(prompt, max_tokens=1024):
+    claude_response = bedrock_runtime.invoke_model(
+        modelId=MODEL_ID,
+        body=json.dumps({
+            'anthropic_version': 'bedrock-2023-05-31',
+            'max_tokens': max_tokens,
+            'messages': [
+                {'role': 'user', 'content': prompt}
+            ],
+        }),
+        contentType='application/json',
+        accept='application/json',
+    )
+    response_body = json.loads(claude_response['body'].read())
+    return response_body['content'][0]['text']
+
 
 # ----------------------------------------------------------------
 # ROUTER — reads the HTTP method and path and calls the right handler
@@ -25,7 +59,7 @@ def lambda_handler(event, context):
     print("Event received:", json.dumps(event))
 
     method = event.get('httpMethod') or event.get('requestContext', {}).get('http', {}).get('method', '')
-    path   = event.get('path') or event.get('rawPath', '')
+    path = event.get('path') or event.get('rawPath', '')
 
     # CORS headers on every response
     headers = {
@@ -90,55 +124,57 @@ def lambda_handler(event, context):
             'body': json.dumps({'error': str(e)})
         }
 
+
 # ----------------------------------------------------------------
 # 1. REQUEST UPLOAD URL
 # POST /documents/upload-url
 # ----------------------------------------------------------------
 def request_upload_url(body):
-    file_name    = body.get('fileName', 'document.pdf')
+    file_name = body.get('fileName', 'document.pdf')
     content_type = body.get('contentType', 'application/pdf')
-    file_size    = body.get('fileSize', 0)
+    file_size = body.get('fileSize', 0)
 
     document_id = f"DOC#{str(uuid.uuid4())}"
-    s3_key      = f"uploads/{document_id}/{file_name}"
+    s3_key = f"uploads/{document_id}/{file_name}"
 
-    # Save document record to DynamoDB
     table.put_item(Item={
         'conversation_id': document_id,
-        'message_id':      'METADATA',
-        'fileName':        file_name,
-        'fileSize':        file_size,
-        'contentType':     content_type,
-        's3Key':           s3_key,
-        'status':          'pending_upload',
-        'uploadDate':      datetime.utcnow().isoformat(),
+        'message_id': 'METADATA',
+        'fileName': file_name,
+        'fileSize': file_size,
+        'contentType': content_type,
+        's3Key': s3_key,
+        'status': 'pending_upload',
+        'uploadDate': utc_now_iso(),
     })
 
-    # Generate presigned URL so the frontend can upload directly to S3
     upload_url = s3_client.generate_presigned_url(
         'put_object',
         Params={
-            'Bucket':      BUCKET_NAME,
-            'Key':         s3_key,
+            'Bucket': BUCKET_NAME,
+            'Key': s3_key,
             'ContentType': content_type,
         },
-        ExpiresIn=3600  # URL valid for 1 hour
+        ExpiresIn=3600
     )
 
     return {
         'documentId': document_id,
-        'uploadUrl':  upload_url,
-        'status':     'pending_upload',
+        'uploadUrl': upload_url,
+        'status': 'pending_upload',
     }
+
 
 # ----------------------------------------------------------------
 # 2. COMPLETE UPLOAD
 # POST /documents/complete
 # ----------------------------------------------------------------
 def complete_upload(body):
+    if not DATA_SOURCE_ID:
+        raise RuntimeError("Missing required environment variable: DATA_SOURCE_ID")
+
     document_id = body.get('documentId')
 
-    # Update status to processing
     table.update_item(
         Key={'conversation_id': document_id, 'message_id': 'METADATA'},
         UpdateExpression='SET #s = :s',
@@ -146,16 +182,16 @@ def complete_upload(body):
         ExpressionAttributeValues={':s': 'processing'},
     )
 
-    # Trigger Knowledge Base sync so the new document gets ingested
     bedrock_agent = boto3.client('bedrock-agent')
     kb_response = bedrock_agent.start_ingestion_job(
         knowledgeBaseId=KNOWLEDGE_BASE_ID,
-        dataSourceId=os.environ.get('DATA_SOURCE_ID', ''),
+        dataSourceId=DATA_SOURCE_ID,
     )
 
     print("Ingestion job started:", kb_response)
 
     return {'documentId': document_id, 'status': 'processing'}
+
 
 # ----------------------------------------------------------------
 # 3. LIST DOCUMENTS
@@ -171,17 +207,17 @@ def list_documents():
     documents = []
     for item in items:
         documents.append({
-            'id':         item['conversation_id'],
-            'name':       item.get('fileName', ''),
-            'fileType':   item.get('fileName', '').split('.')[-1].lower(),
-            'size':       item.get('fileSize', 0),
+            'id': item['conversation_id'],
+            'name': item.get('fileName', ''),
+            'fileType': item.get('fileName', '').split('.')[-1].lower(),
+            'size': item.get('fileSize', 0),
             'uploadDate': item.get('uploadDate', ''),
-            'status':     item.get('status', 'unknown'),
+            'status': item.get('status', 'unknown'),
         })
 
-    # Sort newest first
     documents.sort(key=lambda x: x['uploadDate'], reverse=True)
     return documents
+
 
 # ----------------------------------------------------------------
 # 4. GET DOCUMENT
@@ -196,14 +232,15 @@ def get_document(document_id):
         raise Exception(f'Document {document_id} not found')
 
     return {
-        'id':         item['conversation_id'],
-        'name':       item.get('fileName', ''),
-        'fileType':   item.get('fileName', '').split('.')[-1].lower(),
-        'size':       item.get('fileSize', 0),
+        'id': item['conversation_id'],
+        'name': item.get('fileName', ''),
+        'fileType': item.get('fileName', '').split('.')[-1].lower(),
+        'size': item.get('fileSize', 0),
         'uploadDate': item.get('uploadDate', ''),
-        'status':     item.get('status', 'unknown'),
-        's3Key':      item.get('s3Key', ''),
+        'status': item.get('status', 'unknown'),
+        's3Key': item.get('s3Key', ''),
     }
+
 
 # ----------------------------------------------------------------
 # 5. CHAT — the RAG heart of the application
@@ -211,10 +248,9 @@ def get_document(document_id):
 # ----------------------------------------------------------------
 def chat(body):
     conversation_id = body.get('conversationId', f"CONV#{str(uuid.uuid4())}")
-    user_message    = body.get('message', '')
-    document_ids    = body.get('documentIds', [])
+    user_message = body.get('message', '')
+    document_ids = body.get('documentIds', [])
 
-    # Step 1: Retrieve relevant chunks from the Knowledge Base
     retrieval_response = bedrock_agent_runtime.retrieve(
         knowledgeBaseId=KNOWLEDGE_BASE_ID,
         retrievalQuery={'text': user_message},
@@ -225,32 +261,35 @@ def chat(body):
 
     retrieved_chunks = retrieval_response.get('retrievalResults', [])
 
-    # Step 2: Build context from retrieved chunks
     context_parts = []
-    sources       = []
+    sources = []
 
     for i, chunk in enumerate(retrieved_chunks):
-        content  = chunk.get('content', {}).get('text', '')
+        content = chunk.get('content', {}).get('text', '')
         location = chunk.get('location', {}).get('s3Location', {})
-        uri      = location.get('uri', '')
+        uri = location.get('uri', '')
         doc_name = uri.split('/')[-1] if uri else f'Document {i+1}'
 
         context_parts.append(f"[Source {i+1}: {doc_name}]\n{content}")
 
         sources.append({
-            'documentId':   uri,
+            'documentId': uri,
             'documentName': doc_name,
-            'page':         None,
-            'excerpt':      content[:200],
+            'page': None,
+            'excerpt': content[:200],
         })
 
     context = '\n\n'.join(context_parts)
 
-    # Step 3: Build the prompt
+    doc_scope_note = (
+        f"\nRequested document IDs: {', '.join(document_ids)}"
+        if document_ids else ""
+    )
+
     prompt = f"""You are DocPilot Assistant, an intelligent document assistant.
 Answer the user's question based only on the context provided below.
 If the answer is not in the context, say so clearly.
-Always reference which document your answer comes from.
+Always reference which document your answer comes from.{doc_scope_note}
 
 Context:
 {context}
@@ -259,46 +298,31 @@ User question: {user_message}
 
 Answer:"""
 
-    # Step 4: Call Claude Haiku to generate the answer
-    claude_response = bedrock_runtime.invoke_model(
-        modelId='anthropic.claude-haiku-4-5',
-        body=json.dumps({
-            'anthropic_version': 'bedrock-2023-05-31',
-            'max_tokens':        1024,
-            'messages': [
-                {'role': 'user', 'content': prompt}
-            ],
-        }),
-        contentType='application/json',
-        accept='application/json',
-    )
+    answer = invoke_claude(prompt, max_tokens=1024)
 
-    response_body = json.loads(claude_response['body'].read())
-    answer = response_body['content'][0]['text']
-
-    # Step 5: Save conversation to DynamoDB
     message_id = str(uuid.uuid4())
     table.put_item(Item={
         'conversation_id': conversation_id,
-        'message_id':      f'MSG#{message_id}',
-        'role':            'user',
-        'content':         user_message,
-        'timestamp':       datetime.utcnow().isoformat(),
+        'message_id': f'MSG#{message_id}',
+        'role': 'user',
+        'content': user_message,
+        'timestamp': utc_now_iso(),
     })
     table.put_item(Item={
         'conversation_id': conversation_id,
-        'message_id':      f'MSG#{message_id}_response',
-        'role':            'assistant',
-        'content':         answer,
-        'sources':         sources,
-        'timestamp':       datetime.utcnow().isoformat(),
+        'message_id': f'MSG#{message_id}_response',
+        'role': 'assistant',
+        'content': answer,
+        'sources': sources,
+        'timestamp': utc_now_iso(),
     })
 
     return {
         'conversationId': conversation_id,
-        'answer':         answer,
-        'sources':        sources,
+        'answer': answer,
+        'sources': sources,
     }
+
 
 # ----------------------------------------------------------------
 # 6. ANALYZE DOCUMENT
@@ -309,30 +333,30 @@ def analyze_document(document_id, body):
 
     prompts = {
         'executive_summary': 'Provide a concise executive summary including key points, main findings and recommendations.',
-        'key_findings':      'List the most important findings and insights.',
-        'risk_analysis':     'Identify all risks, concerns and issues. Rate each as High, Medium or Low.',
-        'action_items':      'Extract all action items, tasks and commitments. Include owners and deadlines where mentioned.',
-        'important_dates':   'Extract all dates, deadlines and time-bound commitments.',
-        'entities':          'Extract all named entities: people, organisations, systems, locations and standards.',
-        'questions':         'Generate the most important questions someone should ask after reading this document.',
+        'key_findings': 'List the most important findings and insights.',
+        'risk_analysis': 'Identify all risks, concerns and issues. Rate each as High, Medium or Low.',
+        'action_items': 'Extract all action items, tasks and commitments. Include owners and deadlines where mentioned.',
+        'important_dates': 'Extract all dates, deadlines and time-bound commitments.',
+        'entities': 'Extract all named entities: people, organisations, systems, locations and standards.',
+        'questions': 'Generate the most important questions someone should ask after reading this document.',
     }
 
     prompt_text = prompts.get(analysis_type, prompts['executive_summary'])
 
-    # Retrieve relevant content from the Knowledge Base
     retrieval_response = bedrock_agent_runtime.retrieve(
         knowledgeBaseId=KNOWLEDGE_BASE_ID,
-        retrievalQuery={'text': prompt_text},
+        retrievalQuery={'text': f"{document_id} {prompt_text}"},
         retrievalConfiguration={
             'vectorSearchConfiguration': {'numberOfResults': 10}
         },
     )
 
-    chunks   = retrieval_response.get('retrievalResults', [])
-    context  = '\n\n'.join([c.get('content', {}).get('text', '') for c in chunks])
+    chunks = retrieval_response.get('retrievalResults', [])
+    context = '\n\n'.join([c.get('content', {}).get('text', '') for c in chunks])
 
     full_prompt = f"""You are DocPilot Assistant performing document analysis.
 
+Document ID: {document_id}
 Task: {prompt_text}
 
 Document content:
@@ -340,22 +364,10 @@ Document content:
 
 Provide a structured, detailed response."""
 
-    claude_response = bedrock_runtime.invoke_model(
-        modelId='anthropic.claude-haiku-4-5',
-        body=json.dumps({
-            'anthropic_version': 'bedrock-2023-05-31',
-            'max_tokens': 2048,
-            'messages': [{'role': 'user', 'content': full_prompt}],
-        }),
-        contentType='application/json',
-        accept='application/json',
-    )
-
-    response_body = json.loads(claude_response['body'].read())
-    result_text   = response_body['content'][0]['text']
+    result_text = invoke_claude(full_prompt, max_tokens=2048)
 
     return {
-        'documentId':   document_id,
+        'documentId': document_id,
         'analysisType': analysis_type,
         'result': {
             'summary': result_text,
@@ -364,6 +376,7 @@ Provide a structured, detailed response."""
             'recommendations': [],
         },
     }
+
 
 # ----------------------------------------------------------------
 # 7. COMPARE DOCUMENTS
@@ -380,10 +393,10 @@ def compare_documents(body):
         },
     )
 
-    chunks  = retrieval_response.get('retrievalResults', [])
+    chunks = retrieval_response.get('retrievalResults', [])
     context = '\n\n'.join([c.get('content', {}).get('text', '') for c in chunks])
 
-    prompt = f"""Compare the following documents. Identify:
+    prompt = f"""Compare the following documents ({', '.join(document_ids) if document_ids else 'available documents'}). Identify:
 1. Key similarities
 2. Key differences
 3. Recommendations based on the comparison
@@ -391,26 +404,15 @@ def compare_documents(body):
 Document content:
 {context}"""
 
-    claude_response = bedrock_runtime.invoke_model(
-        modelId='anthropic.claude-haiku-4-5',
-        body=json.dumps({
-            'anthropic_version': 'bedrock-2023-05-31',
-            'max_tokens': 2048,
-            'messages': [{'role': 'user', 'content': prompt}],
-        }),
-        contentType='application/json',
-        accept='application/json',
-    )
-
-    response_body = json.loads(claude_response['body'].read())
-    result_text   = response_body['content'][0]['text']
+    result_text = invoke_claude(prompt, max_tokens=2048)
 
     return {
-        'comparison':      result_text,
-        'similarities':    [],
-        'differences':     [],
+        'comparison': result_text,
+        'similarities': [],
+        'differences': [],
         'recommendations': [],
     }
+
 
 # ----------------------------------------------------------------
 # 8. LIST CONVERSATIONS
@@ -421,31 +423,30 @@ def list_conversations():
         FilterExpression='begins_with(conversation_id, :prefix) AND message_id = :m',
         ExpressionAttributeValues={
             ':prefix': 'CONV#',
-            ':m':      'MSG#',
+            ':m': 'MSG#',
         },
     )
 
-    seen    = set()
-    convs   = []
+    seen = set()
+    convs = []
     for item in response.get('Items', []):
         cid = item['conversation_id']
         if cid not in seen:
             seen.add(cid)
             convs.append({
-                'id':        cid,
-                'title':     item.get('content', '')[:50],
+                'id': cid,
+                'title': item.get('content', '')[:50],
                 'updatedAt': item.get('timestamp', ''),
             })
 
     return convs
+
 
 # ----------------------------------------------------------------
 # 9. GET CONVERSATION
 # GET /conversations/{id}
 # ----------------------------------------------------------------
 def get_conversation(conversation_id):
-    from boto3.dynamodb.conditions import Key
-
     response = table.query(
         KeyConditionExpression=Key('conversation_id').eq(conversation_id)
     )
@@ -454,14 +455,14 @@ def get_conversation(conversation_id):
     for item in sorted(response.get('Items', []), key=lambda x: x.get('timestamp', '')):
         if item['message_id'].startswith('MSG#'):
             messages.append({
-                'id':        item['message_id'],
-                'role':      item.get('role', ''),
-                'content':   item.get('content', ''),
-                'sources':   item.get('sources', []),
+                'id': item['message_id'],
+                'role': item.get('role', ''),
+                'content': item.get('content', ''),
+                'sources': item.get('sources', []),
                 'createdAt': item.get('timestamp', ''),
             })
 
     return {
-        'id':       conversation_id,
+        'id': conversation_id,
         'messages': messages,
     }
